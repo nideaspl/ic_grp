@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'fluorescence_data.dart';
 
 void main() => runApp(const FieldNotesApp());
 
@@ -23,21 +26,32 @@ class FieldNotesApp extends StatelessWidget {
 }
 
 class DataPoint {
-  const DataPoint({required this.timestamp, required this.value});
+  const DataPoint({
+    required this.timestamp,
+    required this.value,
+    this.sourceElapsedSeconds,
+  });
 
   final DateTime timestamp;
-  final int value;
+  final double value;
+  final double? sourceElapsedSeconds;
 
-  Map<String, Object> toJson() => {
+  Map<String, Object?> toJson() => {
     'timestamp': timestamp.toUtc().toIso8601String(),
     'value': value,
+    'sourceElapsedSeconds': sourceElapsedSeconds,
   };
 
   factory DataPoint.fromJson(Map<String, dynamic> json) => DataPoint(
     timestamp: DateTime.parse(json['timestamp'] as String).toUtc(),
-    value: json['value'] as int,
+    value: (json['value'] as num).toDouble(),
+    sourceElapsedSeconds: (json['sourceElapsedSeconds'] as num?)?.toDouble(),
   );
 }
+
+double _chartTimeFor(DataPoint point) =>
+    point.sourceElapsedSeconds ??
+    point.timestamp.millisecondsSinceEpoch.toDouble();
 
 class RecordedEvent {
   const RecordedEvent({required this.timestamp, required this.text});
@@ -62,12 +76,14 @@ class Recording {
     required this.endedAt,
     required this.points,
     required this.events,
+    this.eventTimeScale = 1,
   });
 
   final DateTime startedAt;
   final DateTime endedAt;
   final List<DataPoint> points;
   final List<RecordedEvent> events;
+  final double eventTimeScale;
 
   String get name {
     final local = startedAt.toLocal();
@@ -82,6 +98,7 @@ class Recording {
     'endedAt': endedAt.toUtc().toIso8601String(),
     'points': points.map((point) => point.toJson()).toList(),
     'events': events.map((event) => event.toJson()).toList(),
+    'eventTimeScale': eventTimeScale,
   };
 
   factory Recording.fromJson(Map<String, dynamic> json) => Recording(
@@ -93,6 +110,7 @@ class Recording {
     events: (json['events'] as List<dynamic>)
         .map((item) => RecordedEvent.fromJson(item as Map<String, dynamic>))
         .toList(),
+    eventTimeScale: (json['eventTimeScale'] as num?)?.toDouble() ?? 1,
   );
 }
 
@@ -411,18 +429,88 @@ class RecordingPage extends StatefulWidget {
 }
 
 class _RecordingPageState extends State<RecordingPage> {
-  late final DateTime _startedAt = DateTime.now().toUtc();
-  late final List<DataPoint> _points = [
-    DataPoint(timestamp: _startedAt, value: 0),
-  ];
-  final List<RecordedEvent> _events = [];
-  int _value = 0;
+  static const _demoPlaybackRate = 60.0;
 
-  void _changeValue(int change) {
+  late final DateTime _startedAt = DateTime.now().toUtc();
+  final List<DataPoint> _points = [];
+  final List<RecordedEvent> _events = [];
+  List<FluorescenceSample> _samples = [];
+  Timer? _timer;
+  int _nextSampleIndex = 0;
+  bool _isLoading = true;
+  String? _loadError;
+
+  bool get _isReady => !_isLoading && _loadError == null && _samples.isNotEmpty;
+  bool get _isComplete => _isReady && _nextSampleIndex == _samples.length;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDataset();
+  }
+
+  Future<void> _loadDataset() async {
+    _timer?.cancel();
+    if (mounted && !_isLoading) {
+      setState(() {
+        _isLoading = true;
+        _loadError = null;
+        _points.clear();
+        _samples = [];
+      });
+    }
+
+    try {
+      final contents = await rootBundle.loadString(fluorescenceTimeSeriesAsset);
+      final samples = parseFluorescenceTimeSeries(contents);
+      if (!mounted) return;
+      setState(() {
+        _samples = samples;
+        _nextSampleIndex = 1;
+        _points
+          ..clear()
+          ..add(
+            DataPoint(
+              timestamp: _startedAt,
+              value: samples.first.intensity,
+              sourceElapsedSeconds: 0,
+            ),
+          );
+        _isLoading = false;
+        _loadError = null;
+      });
+      _timer = Timer.periodic(
+        const Duration(seconds: 1),
+        (_) => _appendNextSample(),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _loadError = 'Could not load fluorescence data: $error';
+      });
+    }
+  }
+
+  void _appendNextSample() {
+    if (_nextSampleIndex >= _samples.length) {
+      _timer?.cancel();
+      return;
+    }
+
+    final sample = _samples[_nextSampleIndex];
     setState(() {
-      _value += change;
-      _points.add(DataPoint(timestamp: DateTime.now().toUtc(), value: _value));
+      _points.add(
+        DataPoint(
+          timestamp: DateTime.now().toUtc(),
+          value: sample.intensity,
+          sourceElapsedSeconds:
+              sample.elapsedSeconds - _samples.first.elapsedSeconds,
+        ),
+      );
+      _nextSampleIndex++;
     });
+    if (_nextSampleIndex == _samples.length) _timer?.cancel();
   }
 
   Future<void> _addEvent() async {
@@ -434,14 +522,22 @@ class _RecordingPageState extends State<RecordingPage> {
   }
 
   void _stopRecording() {
+    _timer?.cancel();
     Navigator.of(context).pop(
       Recording(
         startedAt: _startedAt,
         endedAt: DateTime.now().toUtc(),
         points: List.unmodifiable(_points),
         events: List.unmodifiable(_events),
+        eventTimeScale: _demoPlaybackRate,
       ),
     );
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
   }
 
   @override
@@ -449,9 +545,11 @@ class _RecordingPageState extends State<RecordingPage> {
     appBar: AppBar(
       title: const Text('Data collection'),
       leading: IconButton(
-        tooltip: 'Stop data collection',
-        onPressed: _stopRecording,
-        icon: const Icon(Icons.stop_circle_outlined),
+        tooltip: _isReady ? 'Stop data collection' : 'Cancel data loading',
+        onPressed: _isReady
+            ? _stopRecording
+            : () => Navigator.of(context).pop(),
+        icon: Icon(_isReady ? Icons.stop_circle_outlined : Icons.close),
       ),
       actions: [
         Padding(
@@ -468,7 +566,7 @@ class _RecordingPageState extends State<RecordingPage> {
                   vertical: 6,
                 ),
                 child: Text(
-                  'LIVE',
+                  _isComplete ? 'DATA COMPLETE' : 'LIVE',
                   style: Theme.of(context).textTheme.labelLarge,
                 ),
               ),
@@ -480,79 +578,105 @@ class _RecordingPageState extends State<RecordingPage> {
     body: Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 760),
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
-          children: [
-            Text(
-              'Started ${_clockTime(_startedAt.toLocal())}',
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
-            const SizedBox(height: 4),
-            Text(
-              'Measurements and events are timestamped in UTC.',
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-            const SizedBox(height: 16),
-            _DataChart(points: _points, events: _events),
-            const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(20),
+        child: _isLoading
+            ? const Center(
                 child: Column(
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    Text(
-                      '$_value',
-                      key: const Key('current-value'),
-                      style: Theme.of(context).textTheme.displayMedium,
-                    ),
-                    Text(
-                      'Current value',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 12),
-                    Wrap(
-                      alignment: WrapAlignment.center,
-                      spacing: 12,
-                      runSpacing: 12,
-                      children: [
-                        FilledButton.tonalIcon(
-                          key: const Key('decrement'),
-                          onPressed: () => _changeValue(-1),
-                          icon: const Icon(Icons.remove),
-                          label: const Text('−'),
-                        ),
-                        FilledButton.tonalIcon(
-                          key: const Key('increment'),
-                          onPressed: () => _changeValue(1),
-                          icon: const Icon(Icons.add),
-                          label: const Text('+'),
-                        ),
-                        OutlinedButton.icon(
-                          key: const Key('add-event'),
-                          onPressed: _addEvent,
-                          icon: const Icon(Icons.event_note),
-                          label: const Text('Event'),
-                        ),
-                      ],
-                    ),
+                    CircularProgressIndicator(),
+                    SizedBox(height: 12),
+                    Text('Loading fluorescence time series…'),
                   ],
                 ),
+              )
+            : _loadError != null
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _loadError!,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        onPressed: _loadDataset,
+                        child: const Text('Retry'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            : ListView(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+                children: [
+                  Text(
+                    'Started ${_clockTime(_startedAt.toLocal())}',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'Fluorescence samples play at 1 second per source minute.',
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                  const SizedBox(height: 16),
+                  _DataChart(
+                    points: _points,
+                    events: _events,
+                    recordingStartedAt: _startedAt,
+                    eventTimeScale: _demoPlaybackRate,
+                  ),
+                  const SizedBox(height: 12),
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        children: [
+                          Text(
+                            _points.last.value.toStringAsFixed(5),
+                            key: const Key('current-intensity'),
+                            style: Theme.of(context).textTheme.displayMedium,
+                          ),
+                          Text(
+                            'Fluorescence intensity',
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Sample ${_points.length} of ${_samples.length}',
+                            key: const Key('sample-progress'),
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          const SizedBox(height: 12),
+                          OutlinedButton.icon(
+                            key: const Key('add-event'),
+                            onPressed: _addEvent,
+                            icon: const Icon(Icons.event_note),
+                            label: const Text('Event'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  FilledButton.icon(
+                    key: const Key('stop-recording'),
+                    onPressed: _stopRecording,
+                    icon: const Icon(Icons.stop),
+                    label: const Text('Stop and save recording'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: Theme.of(context).colorScheme.error,
+                      foregroundColor: Theme.of(context).colorScheme.onError,
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                    ),
+                  ),
+                ],
               ),
-            ),
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              key: const Key('stop-recording'),
-              onPressed: _stopRecording,
-              icon: const Icon(Icons.stop),
-              label: const Text('Stop and save recording'),
-              style: FilledButton.styleFrom(
-                backgroundColor: Theme.of(context).colorScheme.error,
-                foregroundColor: Theme.of(context).colorScheme.onError,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-            ),
-          ],
-        ),
       ),
     ),
   );
@@ -626,7 +750,12 @@ class RecordingPreviewPage extends StatelessWidget {
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
-            _DataChart(points: recording.points, events: recording.events),
+            _DataChart(
+              points: recording.points,
+              events: recording.events,
+              recordingStartedAt: recording.startedAt,
+              eventTimeScale: recording.eventTimeScale,
+            ),
             const SizedBox(height: 16),
             Text('Key events', style: Theme.of(context).textTheme.titleLarge),
             if (recording.events.isEmpty)
@@ -657,10 +786,17 @@ class RecordingPreviewPage extends StatelessWidget {
 }
 
 class _DataChart extends StatelessWidget {
-  const _DataChart({required this.points, required this.events});
+  const _DataChart({
+    required this.points,
+    required this.events,
+    required this.recordingStartedAt,
+    required this.eventTimeScale,
+  });
 
   final List<DataPoint> points;
   final List<RecordedEvent> events;
+  final DateTime recordingStartedAt;
+  final double eventTimeScale;
 
   @override
   Widget build(BuildContext context) {
@@ -685,7 +821,7 @@ class _DataChart extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Data over time',
+              'Fluorescence intensity',
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 8),
@@ -699,11 +835,11 @@ class _DataChart extends StatelessWidget {
                   const chartBottomInset = 28.0;
                   final chartWidth = constraints.maxWidth - inset * 2;
                   final chartHeight = 268 - chartTop - chartBottomInset;
-                  final firstTime =
-                      points.first.timestamp.millisecondsSinceEpoch;
-                  final timeRange =
-                      (points.last.timestamp.millisecondsSinceEpoch - firstTime)
-                          .clamp(1000, 1 << 60);
+                  final usesSourceTime =
+                      points.first.sourceElapsedSeconds != null;
+                  final firstTime = _chartTimeFor(points.first);
+                  final timeRange = (_chartTimeFor(points.last) - firstTime)
+                      .clamp(usesSourceTime ? 1.0 : 1000.0, double.infinity);
                   final valueRange = (high - low).clamp(1.0, double.infinity);
                   return Stack(
                     clipBehavior: Clip.hardEdge,
@@ -723,7 +859,7 @@ class _DataChart extends StatelessWidget {
                         left: inset,
                         bottom: 0,
                         child: Text(
-                          _clockTime(points.first.timestamp.toLocal()),
+                          _elapsedLabel(points.first, points.first),
                           style: Theme.of(context).textTheme.labelSmall,
                         ),
                       ),
@@ -731,19 +867,25 @@ class _DataChart extends StatelessWidget {
                         right: inset,
                         bottom: 0,
                         child: Text(
-                          _clockTime(points.last.timestamp.toLocal()),
+                          _elapsedLabel(points.last, points.first),
                           style: Theme.of(context).textTheme.labelSmall,
                         ),
                       ),
                       for (final event in events)
                         Builder(
                           builder: (context) {
+                            final chartEventTime = usesSourceTime
+                                ? event.timestamp
+                                          .difference(recordingStartedAt)
+                                          .inMicroseconds /
+                                      Duration.microsecondsPerSecond *
+                                      eventTimeScale
+                                : event.timestamp.millisecondsSinceEpoch
+                                      .toDouble();
                             final progress =
-                                ((event.timestamp.millisecondsSinceEpoch -
-                                            firstTime) /
-                                        timeRange)
+                                ((chartEventTime - firstTime) / timeRange)
                                     .clamp(0.0, 1.0);
-                            final value = _valueAt(points, event.timestamp);
+                            final value = _valueAt(points, chartEventTime);
                             final x = inset + chartWidth * progress;
                             final y =
                                 chartTop +
@@ -810,17 +952,27 @@ class _DataChart extends StatelessWidget {
     );
   }
 
-  double _valueAt(List<DataPoint> points, DateTime timestamp) {
+  String _elapsedLabel(DataPoint point, DataPoint firstPoint) {
+    final seconds =
+        point.sourceElapsedSeconds != null &&
+            firstPoint.sourceElapsedSeconds != null
+        ? point.sourceElapsedSeconds! - firstPoint.sourceElapsedSeconds!
+        : point.timestamp.difference(firstPoint.timestamp).inMilliseconds /
+              1000;
+    if (seconds >= 60) return '${(seconds / 60).toStringAsFixed(0)} min';
+    return '${seconds.toStringAsFixed(0)} sec';
+  }
+
+  double _valueAt(List<DataPoint> points, double chartTime) {
     for (var index = 1; index < points.length; index++) {
       final previous = points[index - 1];
       final next = points[index];
-      if (!timestamp.isAfter(next.timestamp)) {
-        final duration = next.timestamp
-            .difference(previous.timestamp)
-            .inMicroseconds;
-        if (duration <= 0) return next.value.toDouble();
-        final progress =
-            timestamp.difference(previous.timestamp).inMicroseconds / duration;
+      final previousTime = _chartTimeFor(previous);
+      final nextTime = _chartTimeFor(next);
+      if (chartTime <= nextTime) {
+        final duration = nextTime - previousTime;
+        if (duration <= 0) return next.value;
+        final progress = (chartTime - previousTime) / duration;
         return previous.value + (next.value - previous.value) * progress;
       }
     }
@@ -861,12 +1013,13 @@ class _DataChartPainter extends CustomPainter {
       final y = chart.top + chart.height * index / 3;
       canvas.drawLine(Offset(chart.left, y), Offset(chart.right, y), gridPaint);
     }
-    final firstTime = points.first.timestamp.millisecondsSinceEpoch;
-    final timeRange = (points.last.timestamp.millisecondsSinceEpoch - firstTime)
-        .clamp(1000, 1 << 60);
+    final firstTime = _chartTimeFor(points.first);
+    final timeRange = (_chartTimeFor(points.last) - firstTime).clamp(
+      points.first.sourceElapsedSeconds == null ? 1000.0 : 1.0,
+      double.infinity,
+    );
     final coordinates = points.map((point) {
-      final timeProgress =
-          (point.timestamp.millisecondsSinceEpoch - firstTime) / timeRange;
+      final timeProgress = (_chartTimeFor(point) - firstTime) / timeRange;
       final valueProgress = (point.value - low) / (high - low);
       return Offset(
         chart.left + chart.width * timeProgress,

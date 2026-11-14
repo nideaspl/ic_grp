@@ -10,7 +10,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  testWidgets('a collection session logs UTC points and events, then saves', (
+  testWidgets('fluorescence samples play each minute as one second', (
     tester,
   ) async {
     await tester.pumpWidget(const FieldNotesApp());
@@ -19,11 +19,14 @@ void main() {
 
     await tester.tap(find.byKey(const Key('start-recording')));
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.byKey(const Key('increment')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('increment')));
-    await tester.pump();
-    expect(find.text('1'), findsOneWidget);
+    expect(find.text('Sample 1 of 180'), findsOneWidget);
+    expect(find.text('0.00012'), findsOneWidget);
+    expect(find.byKey(const Key('increment')), findsNothing);
+    expect(find.byKey(const Key('decrement')), findsNothing);
+
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('Sample 3 of 180'), findsOneWidget);
+    expect(find.text('0.00011'), findsOneWidget);
 
     await tester.ensureVisible(find.byKey(const Key('add-event')));
     await tester.pumpAndSettle();
@@ -40,7 +43,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('stop-recording')));
     await tester.pumpAndSettle();
-    expect(find.text('2 data points · 1 events'), findsOneWidget);
+    final savedSummary = find.textContaining('data points · 1 events');
+    expect(savedSummary, findsOneWidget);
 
     final preferences = await SharedPreferences.getInstance();
     final stored =
@@ -48,12 +52,21 @@ void main() {
     final record = stored.single as Map<String, dynamic>;
     final points = record['points'] as List<dynamic>;
     final events = record['events'] as List<dynamic>;
-    expect(points, hasLength(2));
+    expect(points.length, greaterThanOrEqualTo(3));
     expect(events, hasLength(1));
+    expect((points[0] as Map<String, dynamic>)['value'], 0.00012);
+    expect((points[2] as Map<String, dynamic>)['value'], 0.00011);
+    expect(
+      (points[2] as Map<String, dynamic>)['sourceElapsedSeconds'],
+      closeTo(120.02035, 0.001),
+    );
+    expect(record['eventTimeScale'], 60);
+    expect((record['startedAt'] as String), endsWith('Z'));
     expect((points.first as Map<String, dynamic>)['timestamp'], endsWith('Z'));
+    expect((points[2] as Map<String, dynamic>)['timestamp'], endsWith('Z'));
     expect((events.single as Map<String, dynamic>)['timestamp'], endsWith('Z'));
 
-    await tester.tap(find.text('2 data points · 1 events'));
+    await tester.tap(savedSummary);
     await tester.pumpAndSettle();
     expect(find.text('Key events'), findsOneWidget);
     expect(find.text('Observed a change'), findsWidgets);
