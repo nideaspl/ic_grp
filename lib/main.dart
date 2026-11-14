@@ -1,12 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'fluorescence_data.dart';
+import 'ble_protocol.dart';
 
 void main() => runApp(const FieldNotesApp());
 
@@ -30,22 +31,30 @@ class DataPoint {
     required this.timestamp,
     required this.value,
     this.sourceElapsedSeconds,
+    this.pd0Volts,
+    this.pd1Volts,
   });
 
   final DateTime timestamp;
   final double value;
   final double? sourceElapsedSeconds;
+  final double? pd0Volts;
+  final double? pd1Volts;
 
   Map<String, Object?> toJson() => {
     'timestamp': timestamp.toUtc().toIso8601String(),
     'value': value,
     'sourceElapsedSeconds': sourceElapsedSeconds,
+    'pd0Volts': pd0Volts,
+    'pd1Volts': pd1Volts,
   };
 
   factory DataPoint.fromJson(Map<String, dynamic> json) => DataPoint(
     timestamp: DateTime.parse(json['timestamp'] as String).toUtc(),
     value: (json['value'] as num).toDouble(),
     sourceElapsedSeconds: (json['sourceElapsedSeconds'] as num?)?.toDouble(),
+    pd0Volts: (json['pd0Volts'] as num?)?.toDouble(),
+    pd1Volts: (json['pd1Volts'] as num?)?.toDouble(),
   );
 }
 
@@ -255,12 +264,21 @@ class _HomePageState extends State<HomePage> {
 
   String _toCsv(Recording recording) {
     final rows = <List<String>>[
-      ['type', 'timestamp_utc', 'value', 'event'],
+      [
+        'type',
+        'timestamp_utc',
+        'normalized_intensity',
+        'pd0_volts',
+        'pd1_volts',
+        'event',
+      ],
       ...recording.points.map(
         (point) => [
-          'data',
+          'measurement',
           point.timestamp.toUtc().toIso8601String(),
           '${point.value}',
+          point.pd0Volts?.toString() ?? '',
+          point.pd1Volts?.toString() ?? '',
           '',
         ],
       ),
@@ -268,6 +286,8 @@ class _HomePageState extends State<HomePage> {
         (event) => [
           'event',
           event.timestamp.toUtc().toIso8601String(),
+          '',
+          '',
           '',
           '"${event.text.replaceAll('"', '""')}"',
         ],
@@ -429,88 +449,270 @@ class RecordingPage extends StatefulWidget {
 }
 
 class _RecordingPageState extends State<RecordingPage> {
-  static const _demoPlaybackRate = 60.0;
-
   late final DateTime _startedAt = DateTime.now().toUtc();
+  final FlutterReactiveBle _ble = FlutterReactiveBle();
   final List<DataPoint> _points = [];
   final List<RecordedEvent> _events = [];
-  List<FluorescenceSample> _samples = [];
-  Timer? _timer;
-  int _nextSampleIndex = 0;
-  bool _isLoading = true;
-  String? _loadError;
-
-  bool get _isReady => !_isLoading && _loadError == null && _samples.isNotEmpty;
-  bool get _isComplete => _isReady && _nextSampleIndex == _samples.length;
+  final Map<String, DiscoveredDevice> _devices = {};
+  StreamSubscription<BleStatus>? _statusSubscription;
+  StreamSubscription<DiscoveredDevice>? _scanSubscription;
+  StreamSubscription<ConnectionStateUpdate>? _connectionSubscription;
+  StreamSubscription<List<int>>? _measurementSubscription;
+  Timer? _scanTimer;
+  BleStatus _bleStatus = BleStatus.unknown;
+  String _connectionMessage = 'Checking Bluetooth availability…';
+  String? _connectingDeviceId;
+  String? _connectedDeviceId;
+  String? _connectedDeviceName;
+  int? _lastSequence;
+  int _droppedPackets = 0;
+  bool _isScanning = false;
 
   @override
   void initState() {
     super.initState();
-    _loadDataset();
+    _statusSubscription = _ble.statusStream.listen(
+      _onBleStatus,
+      onError: (Object error) =>
+          _setConnectionMessage('Could not read Bluetooth status: $error'),
+    );
   }
 
-  Future<void> _loadDataset() async {
-    _timer?.cancel();
-    if (mounted && !_isLoading) {
-      setState(() {
-        _isLoading = true;
-        _loadError = null;
-        _points.clear();
-        _samples = [];
-      });
+  void _onBleStatus(BleStatus status) {
+    if (!mounted) return;
+    setState(() => _bleStatus = status);
+
+    if (status == BleStatus.ready) {
+      if (_connectedDeviceId == null && !_isScanning) {
+        unawaited(_scanForDevices());
+      }
+      return;
     }
 
+    _scanTimer?.cancel();
+    _scanTimer = null;
+    final scanSubscription = _scanSubscription;
+    _scanSubscription = null;
+    if (scanSubscription != null) unawaited(scanSubscription.cancel());
+    setState(() {
+      _isScanning = false;
+      _connectionMessage = switch (status) {
+        BleStatus.unknown => 'Checking Bluetooth availability…',
+        BleStatus.unsupported => 'This device does not support Bluetooth LE.',
+        BleStatus.unauthorized =>
+          'Bluetooth permission is denied. Allow Bluetooth in Settings.',
+        BleStatus.poweredOff => 'Turn on Bluetooth to find the Nano ESP32.',
+        BleStatus.locationServicesDisabled =>
+          'Enable location services to scan for Bluetooth devices.',
+        BleStatus.ready => _connectionMessage,
+      };
+    });
+  }
+
+  Future<void> _scanForDevices() async {
+    if (_isScanning || _bleStatus != BleStatus.ready) return;
+    final previousSubscription = _scanSubscription;
+    _scanSubscription = null;
+    if (previousSubscription != null) await previousSubscription.cancel();
+    if (!mounted || _bleStatus != BleStatus.ready) return;
+
+    setState(() {
+      _devices.clear();
+      _isScanning = true;
+      _connectionMessage = 'Scanning for $ppgBleDeviceName…';
+    });
+
     try {
-      final contents = await rootBundle.loadString(fluorescenceTimeSeriesAsset);
-      final samples = parseFluorescenceTimeSeries(contents);
-      if (!mounted) return;
-      setState(() {
-        _samples = samples;
-        _nextSampleIndex = 1;
-        _points
-          ..clear()
-          ..add(
-            DataPoint(
-              timestamp: _startedAt,
-              value: samples.first.intensity,
-              sourceElapsedSeconds: 0,
-            ),
+      _scanSubscription = _ble
+          .scanForDevices(
+            withServices: [ppgBleServiceId],
+            scanMode: ScanMode.lowLatency,
+          )
+          .listen(
+            (device) {
+              if (!mounted) return;
+              setState(() => _devices[device.id] = device);
+            },
+            onError: (Object error) {
+              if (!mounted) return;
+              setState(() {
+                _isScanning = false;
+                _scanSubscription = null;
+                _connectionMessage = 'Bluetooth scan failed: $error';
+              });
+            },
           );
-        _isLoading = false;
-        _loadError = null;
-      });
-      _timer = Timer.periodic(
-        const Duration(seconds: 1),
-        (_) => _appendNextSample(),
+      _scanTimer = Timer(
+        const Duration(seconds: 15),
+        () => unawaited(_finishScan()),
       );
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _isLoading = false;
-        _loadError = 'Could not load fluorescence data: $error';
+        _isScanning = false;
+        _scanSubscription = null;
+        _connectionMessage = 'Bluetooth scan failed: $error';
       });
     }
   }
 
-  void _appendNextSample() {
-    if (_nextSampleIndex >= _samples.length) {
-      _timer?.cancel();
-      return;
-    }
+  Future<void> _finishScan() async {
+    _scanTimer?.cancel();
+    _scanTimer = null;
+    final subscription = _scanSubscription;
+    _scanSubscription = null;
+    if (subscription != null) await subscription.cancel();
+    if (!mounted || !_isScanning) return;
 
-    final sample = _samples[_nextSampleIndex];
     setState(() {
-      _points.add(
-        DataPoint(
-          timestamp: DateTime.now().toUtc(),
-          value: sample.intensity,
-          sourceElapsedSeconds:
-              sample.elapsedSeconds - _samples.first.elapsedSeconds,
-        ),
-      );
-      _nextSampleIndex++;
+      _isScanning = false;
+      _connectionMessage = _devices.isEmpty
+          ? 'No Nano ESP32 found. Check power and tap Scan to retry.'
+          : 'Select the Nano ESP32 to connect.';
     });
-    if (_nextSampleIndex == _samples.length) _timer?.cancel();
+  }
+
+  Future<void> _connectToDevice(DiscoveredDevice device) async {
+    if (_connectingDeviceId != null || _connectedDeviceId != null) return;
+    await _finishScan();
+    if (!mounted) return;
+
+    final name = device.name.isEmpty ? ppgBleDeviceName : device.name;
+    setState(() {
+      _connectingDeviceId = device.id;
+      _connectionMessage = 'Connecting to $name…';
+    });
+
+    final characteristic = QualifiedCharacteristic(
+      serviceId: ppgBleServiceId,
+      characteristicId: ppgBleMeasurementId,
+      deviceId: device.id,
+    );
+
+    try {
+      _connectionSubscription = _ble
+          .connectToDevice(
+            id: device.id,
+            servicesWithCharacteristicsToDiscover: {
+              ppgBleServiceId: [ppgBleMeasurementId],
+            },
+            connectionTimeout: const Duration(seconds: 12),
+          )
+          .listen(
+            (update) {
+              if (!mounted) return;
+              if (update.connectionState == DeviceConnectionState.connected) {
+                setState(() {
+                  _connectingDeviceId = null;
+                  _connectedDeviceId = device.id;
+                  _connectedDeviceName = name;
+                  _connectionMessage = 'Connected. Waiting for measurements…';
+                });
+                _measurementSubscription ??= _ble
+                    .subscribeToCharacteristic(characteristic)
+                    .listen(
+                      _onMeasurementPacket,
+                      onError: (Object error) => _setConnectionMessage(
+                        'Measurement stream failed: $error',
+                      ),
+                    );
+              } else if (update.connectionState ==
+                  DeviceConnectionState.disconnected) {
+                final measurementSubscription = _measurementSubscription;
+                _measurementSubscription = null;
+                if (measurementSubscription != null) {
+                  unawaited(measurementSubscription.cancel());
+                }
+                setState(() {
+                  _connectingDeviceId = null;
+                  _connectedDeviceId = null;
+                  _connectedDeviceName = null;
+                  _lastSequence = null;
+                  _connectionMessage = 'Disconnected from $name.';
+                });
+                _connectionSubscription = null;
+              } else if (update.connectionState ==
+                  DeviceConnectionState.connecting) {
+                _setConnectionMessage('Connecting to $name…');
+              }
+            },
+            onError: (Object error) {
+              if (!mounted) return;
+              final measurementSubscription = _measurementSubscription;
+              _measurementSubscription = null;
+              if (measurementSubscription != null) {
+                unawaited(measurementSubscription.cancel());
+              }
+              _connectionSubscription = null;
+              setState(() {
+                _connectingDeviceId = null;
+                _connectedDeviceId = null;
+                _connectedDeviceName = null;
+                _connectionMessage = 'Could not connect to $name: $error';
+              });
+            },
+          );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _connectingDeviceId = null;
+        _connectionMessage = 'Could not connect to $name: $error';
+      });
+    }
+  }
+
+  void _onMeasurementPacket(List<int> packet) {
+    if (!mounted) return;
+    try {
+      final measurement = PpgBleMeasurement.fromPacket(packet);
+      setState(() {
+        final previousSequence = _lastSequence;
+        if (previousSequence != null) {
+          final expected = (previousSequence + 1) & 0xFFFFFFFF;
+          final missing = (measurement.sequence - expected) & 0xFFFFFFFF;
+          if (missing < 0x80000000) _droppedPackets += missing;
+        }
+        _lastSequence = measurement.sequence;
+        _points.add(
+          DataPoint(
+            timestamp: DateTime.now().toUtc(),
+            value: measurement.normalizedIntensity,
+            pd0Volts: measurement.pd0Volts,
+            pd1Volts: measurement.pd1Volts,
+          ),
+        );
+        _connectionMessage = _droppedPackets == 0
+            ? 'Receiving live measurements.'
+            : 'Receiving live measurements · $_droppedPackets packets missed.';
+      });
+    } on FormatException catch (error) {
+      _setConnectionMessage('Ignored invalid sensor packet: $error');
+    }
+  }
+
+  Future<void> _disconnect() async {
+    final measurementSubscription = _measurementSubscription;
+    _measurementSubscription = null;
+    final connectionSubscription = _connectionSubscription;
+    _connectionSubscription = null;
+    if (measurementSubscription != null) {
+      await measurementSubscription.cancel();
+    }
+    if (connectionSubscription != null) {
+      await connectionSubscription.cancel();
+    }
+    if (!mounted) return;
+    setState(() {
+      _connectedDeviceId = null;
+      _connectedDeviceName = null;
+      _connectingDeviceId = null;
+      _lastSequence = null;
+      _connectionMessage = 'Disconnected from the Nano ESP32.';
+    });
+  }
+
+  void _setConnectionMessage(String message) {
+    if (mounted) setState(() => _connectionMessage = message);
   }
 
   Future<void> _addEvent() async {
@@ -522,22 +724,109 @@ class _RecordingPageState extends State<RecordingPage> {
   }
 
   void _stopRecording() {
-    _timer?.cancel();
+    if (_points.isEmpty) {
+      Navigator.of(context).pop();
+      return;
+    }
     Navigator.of(context).pop(
       Recording(
         startedAt: _startedAt,
         endedAt: DateTime.now().toUtc(),
         points: List.unmodifiable(_points),
         events: List.unmodifiable(_events),
-        eventTimeScale: _demoPlaybackRate,
       ),
     );
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    _scanTimer?.cancel();
+    final subscriptions = [
+      _statusSubscription,
+      _scanSubscription,
+      _connectionSubscription,
+      _measurementSubscription,
+    ];
+    for (final subscription in subscriptions) {
+      if (subscription != null) unawaited(subscription.cancel());
+    }
     super.dispose();
+  }
+
+  Widget _buildBluetoothPanel(BuildContext context) {
+    final connected = _connectedDeviceId != null;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(
+                connected ? Icons.bluetooth_connected : Icons.bluetooth,
+                color: connected
+                    ? Theme.of(context).colorScheme.primary
+                    : Theme.of(context).colorScheme.outline,
+              ),
+              title: Text(_connectedDeviceName ?? 'Arduino Nano ESP32'),
+              subtitle: Text(_connectionMessage),
+              trailing: connected
+                  ? IconButton(
+                      key: const Key('disconnect-ble'),
+                      tooltip: 'Disconnect',
+                      onPressed: _disconnect,
+                      icon: const Icon(Icons.link_off),
+                    )
+                  : null,
+            ),
+            if (!connected) ...[
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const Key('scan-ble'),
+                  onPressed:
+                      _isScanning ||
+                          _connectingDeviceId != null ||
+                          _bleStatus != BleStatus.ready
+                      ? null
+                      : _scanForDevices,
+                  icon: _isScanning
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.bluetooth_searching),
+                  label: Text(
+                    _isScanning ? 'Scanning…' : 'Scan for Nano ESP32',
+                  ),
+                ),
+              ),
+              for (final device in _devices.values)
+                ListTile(
+                  key: Key('ble-device-${device.id}'),
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    device.name.isEmpty ? ppgBleDeviceName : device.name,
+                  ),
+                  subtitle: Text('Signal strength: ${device.rssi} dBm'),
+                  trailing: _connectingDeviceId == device.id
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.chevron_right),
+                  onTap: _connectingDeviceId == null
+                      ? () => _connectToDevice(device)
+                      : null,
+                ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   @override
@@ -545,11 +834,9 @@ class _RecordingPageState extends State<RecordingPage> {
     appBar: AppBar(
       title: const Text('Data collection'),
       leading: IconButton(
-        tooltip: _isReady ? 'Stop data collection' : 'Cancel data loading',
-        onPressed: _isReady
-            ? _stopRecording
-            : () => Navigator.of(context).pop(),
-        icon: Icon(_isReady ? Icons.stop_circle_outlined : Icons.close),
+        tooltip: _points.isEmpty ? 'Cancel session' : 'Stop data collection',
+        onPressed: _stopRecording,
+        icon: Icon(_points.isEmpty ? Icons.close : Icons.stop_circle_outlined),
       ),
       actions: [
         Padding(
@@ -566,7 +853,7 @@ class _RecordingPageState extends State<RecordingPage> {
                   vertical: 6,
                 ),
                 child: Text(
-                  _isComplete ? 'DATA COMPLETE' : 'LIVE',
+                  _connectedDeviceId == null ? 'CONNECT' : 'LIVE',
                   style: Theme.of(context).textTheme.labelLarge,
                 ),
               ),
@@ -578,105 +865,99 @@ class _RecordingPageState extends State<RecordingPage> {
     body: Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 760),
-        child: _isLoading
-            ? const Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(),
-                    SizedBox(height: 12),
-                    Text('Loading fluorescence time series…'),
-                  ],
-                ),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+          children: [
+            Text(
+              'Started ${_clockTime(_startedAt.toLocal())}',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Live sensor data is received over Bluetooth LE.',
+              style: Theme.of(context).textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 12),
+            _buildBluetoothPanel(context),
+            const SizedBox(height: 16),
+            if (_points.isNotEmpty)
+              _DataChart(
+                points: _points,
+                events: _events,
+                recordingStartedAt: _startedAt,
+                eventTimeScale: 1,
               )
-            : _loadError != null
-            ? Center(
+            else
+              const Card(
                 child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
+                  padding: EdgeInsets.all(28),
+                  child: Center(
+                    child: Text('Connect to the Nano ESP32 to receive data.'),
+                  ),
+                ),
+              ),
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  children: [
+                    if (_points.isEmpty)
                       Text(
-                        _loadError!,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.error,
-                        ),
+                        '—',
+                        key: const Key('current-intensity'),
+                        style: Theme.of(context).textTheme.displayMedium,
+                      )
+                    else
+                      Text(
+                        _points.last.value.toStringAsFixed(5),
+                        key: const Key('current-intensity'),
+                        style: Theme.of(context).textTheme.displayMedium,
                       ),
-                      const SizedBox(height: 16),
-                      FilledButton(
-                        onPressed: _loadDataset,
-                        child: const Text('Retry'),
+                    Text(
+                      'Intensity',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${_points.length} measurements received',
+                      key: const Key('sample-progress'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    if (_points.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        'PD0 ${_points.last.pd0Volts?.toStringAsFixed(4) ?? '—'} V'
+                        '  ·  '
+                        'PD1 ${_points.last.pd1Volts?.toStringAsFixed(4) ?? '—'} V',
+                        style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ],
-                  ),
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      key: const Key('add-event'),
+                      onPressed: _addEvent,
+                      icon: const Icon(Icons.event_note),
+                      label: const Text('Event'),
+                    ),
+                  ],
                 ),
-              )
-            : ListView(
-                padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
-                children: [
-                  Text(
-                    'Started ${_clockTime(_startedAt.toLocal())}',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Fluorescence samples play at 1 second per source minute.',
-                    style: Theme.of(context).textTheme.bodyMedium,
-                  ),
-                  const SizedBox(height: 16),
-                  _DataChart(
-                    points: _points,
-                    events: _events,
-                    recordingStartedAt: _startedAt,
-                    eventTimeScale: _demoPlaybackRate,
-                  ),
-                  const SizedBox(height: 12),
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        children: [
-                          Text(
-                            _points.last.value.toStringAsFixed(5),
-                            key: const Key('current-intensity'),
-                            style: Theme.of(context).textTheme.displayMedium,
-                          ),
-                          Text(
-                            'Fluorescence intensity',
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Sample ${_points.length} of ${_samples.length}',
-                            key: const Key('sample-progress'),
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                          const SizedBox(height: 12),
-                          OutlinedButton.icon(
-                            key: const Key('add-event'),
-                            onPressed: _addEvent,
-                            icon: const Icon(Icons.event_note),
-                            label: const Text('Event'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  FilledButton.icon(
-                    key: const Key('stop-recording'),
-                    onPressed: _stopRecording,
-                    icon: const Icon(Icons.stop),
-                    label: const Text('Stop and save recording'),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Theme.of(context).colorScheme.error,
-                      foregroundColor: Theme.of(context).colorScheme.onError,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                    ),
-                  ),
-                ],
               ),
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              key: const Key('stop-recording'),
+              onPressed: _points.isEmpty ? null : _stopRecording,
+              icon: const Icon(Icons.stop),
+              label: const Text('Stop and save recording'),
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.error,
+                foregroundColor: Theme.of(context).colorScheme.onError,
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+            ),
+          ],
+        ),
       ),
     ),
   );

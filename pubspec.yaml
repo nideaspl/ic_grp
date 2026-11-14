@@ -36,6 +36,7 @@ dependencies:
   cupertino_icons: ^1.0.8
   shared_preferences: ^2.5.6
   share_plus: ^13.3.1
+  flutter_reactive_ble: ^5.6.0
 
 dev_dependencies:
   flutter_test:
@@ -59,8 +60,6 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
-  assets:
-    - "PPG_Fluorescence_Data/Data Collection/Participant 1/Data array - Fluorescence vs time.txt"
 
   # To add assets to your application, add an assets section, like this:
   # assets:
