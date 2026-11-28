@@ -39,7 +39,7 @@ void loop() {
 
   lastSampleMs = nowMs;
   const FluorescenceSample& sample = kFluorescenceSamples[sampleIndex];
-  ble_send(NAN, NAN, sample.intensity);
+  ble_send(sample.elapsedSeconds, NAN, NAN, sample.intensity);
   Serial.printf("FLUORESCENCE,%u,%.5f,%.5f\n",
                 static_cast<unsigned>(sampleIndex + 1), sample.elapsedSeconds,
                 sample.intensity);

@@ -10,12 +10,12 @@
 
 namespace ppg_ble {
 
-static constexpr char kDeviceName[] = "PPG-NanoESP32";
+static constexpr char kDeviceName[] = "NanoESP32";
 static constexpr char kServiceUuid[] =
     "7d2a0001-9c31-4f41-9b7c-5f37d10a1000";
 static constexpr char kMeasurementUuid[] =
     "7d2a0002-9c31-4f41-9b7c-5f37d10a1000";
-static constexpr size_t kPacketSize = 16;
+static constexpr size_t kPacketSize = 20;
 
 static BLECharacteristic* measurementCharacteristic = nullptr;
 static BLEAdvertising* advertising = nullptr;
@@ -70,8 +70,8 @@ inline bool ble_is_connected() {
   return ppg_ble::deviceConnected;
 }
 
-inline void ble_send(float pd0Volts, float pd1Volts,
-                     float normalizedIntensity) {
+inline void ble_send(float sourceElapsedSeconds, float pd0Volts,
+                     float pd1Volts, float normalizedIntensity) {
   ble_poll();
   if (!ppg_ble::deviceConnected ||
       ppg_ble::measurementCharacteristic == nullptr) {
@@ -81,10 +81,16 @@ inline void ble_send(float pd0Volts, float pd1Volts,
   uint8_t packet[ppg_ble::kPacketSize];
   const uint32_t sequence = ppg_ble::sequenceNumber++;
   memcpy(packet, &sequence, sizeof(sequence));
-  memcpy(packet + 4, &pd0Volts, sizeof(pd0Volts));
-  memcpy(packet + 8, &pd1Volts, sizeof(pd1Volts));
-  memcpy(packet + 12, &normalizedIntensity, sizeof(normalizedIntensity));
+  memcpy(packet + 4, &sourceElapsedSeconds, sizeof(sourceElapsedSeconds));
+  memcpy(packet + 8, &pd0Volts, sizeof(pd0Volts));
+  memcpy(packet + 12, &pd1Volts, sizeof(pd1Volts));
+  memcpy(packet + 16, &normalizedIntensity, sizeof(normalizedIntensity));
 
   ppg_ble::measurementCharacteristic->setValue(packet, sizeof(packet));
   ppg_ble::measurementCharacteristic->notify();
+}
+
+inline void ble_send(float pd0Volts, float pd1Volts,
+                     float normalizedIntensity) {
+  ble_send(NAN, pd0Volts, pd1Volts, normalizedIntensity);
 }

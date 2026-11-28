@@ -6,6 +6,49 @@ import 'package:flutter_application_1/main.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  test('peak time and AUC use source minutes through the first peak', () {
+    final start = DateTime.utc(2026, 1, 1);
+    final points = [
+      DataPoint(timestamp: start, sourceElapsedSeconds: 12, value: 0),
+      DataPoint(
+        timestamp: start.add(const Duration(seconds: 3)),
+        sourceElapsedSeconds: 72,
+        value: 2,
+      ),
+      DataPoint(
+        timestamp: start.add(const Duration(seconds: 6)),
+        sourceElapsedSeconds: 132,
+        value: 4,
+      ),
+      DataPoint(
+        timestamp: start.add(const Duration(seconds: 9)),
+        sourceElapsedSeconds: 192,
+        value: 3,
+      ),
+    ];
+
+    final metrics = calculateRecordingMetrics(points)!;
+
+    expect(metrics.peakIndex, 2);
+    expect(metrics.peakTimeMinutes, 2);
+    expect(metrics.peakIntensity, 4);
+    expect(metrics.aucToPeakIntensityMinutes, 4);
+
+    final recording = Recording(
+      startedAt: start,
+      endedAt: start.add(const Duration(seconds: 3)),
+      points: points,
+      events: const [],
+      peakTimeMinutes: metrics.peakTimeMinutes,
+      peakIntensity: metrics.peakIntensity,
+      aucToPeakIntensityMinutes: metrics.aucToPeakIntensityMinutes,
+    );
+    final restored = Recording.fromJson(recording.toJson());
+    expect(restored.peakTimeMinutes, 2);
+    expect(restored.peakIntensity, 4);
+    expect(restored.aucToPeakIntensityMinutes, 4);
+  });
+
   testWidgets('saved recordings can be selected for JSON or CSV export', (
     tester,
   ) async {

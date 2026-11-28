@@ -86,6 +86,9 @@ class Recording {
     required this.points,
     required this.events,
     this.eventTimeScale = 1,
+    this.peakTimeMinutes,
+    this.peakIntensity,
+    this.aucToPeakIntensityMinutes,
   });
 
   final DateTime startedAt;
@@ -93,6 +96,9 @@ class Recording {
   final List<DataPoint> points;
   final List<RecordedEvent> events;
   final double eventTimeScale;
+  final double? peakTimeMinutes;
+  final double? peakIntensity;
+  final double? aucToPeakIntensityMinutes;
 
   String get name {
     final local = startedAt.toLocal();
@@ -102,24 +108,88 @@ class Recording {
     return '$date · ${_clockTime(local)}';
   }
 
-  Map<String, Object> toJson() => {
+  Map<String, Object?> toJson() => {
     'startedAt': startedAt.toUtc().toIso8601String(),
     'endedAt': endedAt.toUtc().toIso8601String(),
     'points': points.map((point) => point.toJson()).toList(),
     'events': events.map((event) => event.toJson()).toList(),
     'eventTimeScale': eventTimeScale,
+    'peakTimeMinutes': peakTimeMinutes,
+    'peakIntensity': peakIntensity,
+    'aucToPeakIntensityMinutes': aucToPeakIntensityMinutes,
   };
 
-  factory Recording.fromJson(Map<String, dynamic> json) => Recording(
-    startedAt: DateTime.parse(json['startedAt'] as String).toUtc(),
-    endedAt: DateTime.parse(json['endedAt'] as String).toUtc(),
-    points: (json['points'] as List<dynamic>)
+  factory Recording.fromJson(Map<String, dynamic> json) {
+    final points = (json['points'] as List<dynamic>)
         .map((item) => DataPoint.fromJson(item as Map<String, dynamic>))
-        .toList(),
-    events: (json['events'] as List<dynamic>)
-        .map((item) => RecordedEvent.fromJson(item as Map<String, dynamic>))
-        .toList(),
-    eventTimeScale: (json['eventTimeScale'] as num?)?.toDouble() ?? 1,
+        .toList();
+    final metrics = calculateRecordingMetrics(points);
+    return Recording(
+      startedAt: DateTime.parse(json['startedAt'] as String).toUtc(),
+      endedAt: DateTime.parse(json['endedAt'] as String).toUtc(),
+      points: points,
+      events: (json['events'] as List<dynamic>)
+          .map((item) => RecordedEvent.fromJson(item as Map<String, dynamic>))
+          .toList(),
+      eventTimeScale: (json['eventTimeScale'] as num?)?.toDouble() ?? 1,
+      peakTimeMinutes:
+          metrics?.peakTimeMinutes ??
+          (json['peakTimeMinutes'] as num?)?.toDouble() ??
+          ((json['peakTimeSeconds'] as num?)?.toDouble() ?? 0) / 60,
+      peakIntensity:
+          (json['peakIntensity'] as num?)?.toDouble() ?? metrics?.peakIntensity,
+      aucToPeakIntensityMinutes:
+          metrics?.aucToPeakIntensityMinutes ??
+          (json['aucToPeakIntensityMinutes'] as num?)?.toDouble() ??
+          ((json['aucToPeak'] as num?)?.toDouble() ?? 0) / 60,
+    );
+  }
+}
+
+class RecordingMetrics {
+  const RecordingMetrics({
+    required this.peakIndex,
+    required this.peakTimeMinutes,
+    required this.peakIntensity,
+    required this.aucToPeakIntensityMinutes,
+  });
+
+  final int peakIndex;
+  final double peakTimeMinutes;
+  final double peakIntensity;
+  final double aucToPeakIntensityMinutes;
+}
+
+double _measurementTimeSeconds(DataPoint point) =>
+    point.sourceElapsedSeconds ?? point.timestamp.millisecondsSinceEpoch / 1000;
+
+RecordingMetrics? calculateRecordingMetrics(List<DataPoint> points) {
+  if (points.isEmpty) return null;
+
+  var peakIndex = 0;
+  for (var index = 1; index < points.length; index++) {
+    if (points[index].value > points[peakIndex].value) peakIndex = index;
+  }
+
+  var auc = 0.0;
+  for (var index = 1; index <= peakIndex; index++) {
+    final previous = points[index - 1];
+    final current = points[index];
+    final elapsedMinutes =
+        (_measurementTimeSeconds(current) - _measurementTimeSeconds(previous)) /
+        60;
+    auc += (previous.value + current.value) * 0.5 * elapsedMinutes;
+  }
+
+  final peakTimeMinutes =
+      (_measurementTimeSeconds(points[peakIndex]) -
+          _measurementTimeSeconds(points.first)) /
+      60;
+  return RecordingMetrics(
+    peakIndex: peakIndex,
+    peakTimeMinutes: peakTimeMinutes,
+    peakIntensity: points[peakIndex].value,
+    aucToPeakIntensityMinutes: auc,
   );
 }
 
@@ -268,15 +338,32 @@ class _HomePageState extends State<HomePage> {
         'type',
         'timestamp_utc',
         'normalized_intensity',
+        'peak_time_minutes',
+        'peak_intensity',
+        'auc_to_peak_intensity_minutes',
         'pd0_volts',
         'pd1_volts',
         'event',
+      ],
+      [
+        'summary',
+        recording.endedAt.toUtc().toIso8601String(),
+        '',
+        recording.peakTimeMinutes?.toString() ?? '',
+        recording.peakIntensity?.toString() ?? '',
+        recording.aucToPeakIntensityMinutes?.toString() ?? '',
+        '',
+        '',
+        '',
       ],
       ...recording.points.map(
         (point) => [
           'measurement',
           point.timestamp.toUtc().toIso8601String(),
           '${point.value}',
+          '',
+          '',
+          '',
           point.pd0Volts?.toString() ?? '',
           point.pd1Volts?.toString() ?? '',
           '',
@@ -286,6 +373,9 @@ class _HomePageState extends State<HomePage> {
         (event) => [
           'event',
           event.timestamp.toUtc().toIso8601String(),
+          '',
+          '',
+          '',
           '',
           '',
           '',
@@ -677,6 +767,7 @@ class _RecordingPageState extends State<RecordingPage> {
           DataPoint(
             timestamp: DateTime.now().toUtc(),
             value: measurement.normalizedIntensity,
+            sourceElapsedSeconds: measurement.sourceElapsedSeconds,
             pd0Volts: measurement.pd0Volts,
             pd1Volts: measurement.pd1Volts,
           ),
@@ -716,9 +807,10 @@ class _RecordingPageState extends State<RecordingPage> {
   }
 
   Future<void> _addEvent() async {
+    final pressedAt = DateTime.now().toUtc();
     final event = await showDialog<RecordedEvent>(
       context: context,
-      builder: (_) => const _AddEventDialog(),
+      builder: (_) => _AddEventDialog(pressedAt: pressedAt),
     );
     if (event != null && mounted) setState(() => _events.add(event));
   }
@@ -728,12 +820,17 @@ class _RecordingPageState extends State<RecordingPage> {
       Navigator.of(context).pop();
       return;
     }
+    final metrics = calculateRecordingMetrics(_points);
     Navigator.of(context).pop(
       Recording(
         startedAt: _startedAt,
         endedAt: DateTime.now().toUtc(),
         points: List.unmodifiable(_points),
         events: List.unmodifiable(_events),
+        eventTimeScale: _points.first.sourceElapsedSeconds == null ? 1 : 20,
+        peakTimeMinutes: metrics?.peakTimeMinutes,
+        peakIntensity: metrics?.peakIntensity,
+        aucToPeakIntensityMinutes: metrics?.aucToPeakIntensityMinutes,
       ),
     );
   }
@@ -769,7 +866,7 @@ class _RecordingPageState extends State<RecordingPage> {
                     ? Theme.of(context).colorScheme.primary
                     : Theme.of(context).colorScheme.outline,
               ),
-              title: Text(_connectedDeviceName ?? 'Arduino Nano ESP32'),
+              title: Text(_connectedDeviceName ?? ppgBleDeviceName),
               subtitle: Text(_connectionMessage),
               trailing: connected
                   ? IconButton(
@@ -798,9 +895,7 @@ class _RecordingPageState extends State<RecordingPage> {
                           child: CircularProgressIndicator(strokeWidth: 2),
                         )
                       : const Icon(Icons.bluetooth_searching),
-                  label: Text(
-                    _isScanning ? 'Scanning…' : 'Scan for Nano ESP32',
-                  ),
+                  label: Text(_isScanning ? 'Scanning…' : 'Scan for NanoESP32'),
                 ),
               ),
               for (final device in _devices.values)
@@ -882,10 +977,12 @@ class _RecordingPageState extends State<RecordingPage> {
             const SizedBox(height: 16),
             if (_points.isNotEmpty)
               _DataChart(
-                points: _points,
-                events: _events,
-                recordingStartedAt: _startedAt,
-                eventTimeScale: 1,
+                points: List.unmodifiable(_points),
+                events: List.unmodifiable(_events),
+                eventTimeScale: _points.first.sourceElapsedSeconds == null
+                    ? 1
+                    : 20,
+                peakIndex: calculateRecordingMetrics(_points)!.peakIndex,
               )
             else
               const Card(
@@ -924,15 +1021,10 @@ class _RecordingPageState extends State<RecordingPage> {
                       key: const Key('sample-progress'),
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
-                    if (_points.isNotEmpty) ...[
-                      const SizedBox(height: 4),
-                      Text(
-                        'PD0 ${_points.last.pd0Volts?.toStringAsFixed(4) ?? '—'} V'
-                        '  ·  '
-                        'PD1 ${_points.last.pd1Volts?.toStringAsFixed(4) ?? '—'} V',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    ],
+                    const SizedBox(height: 16),
+                    _MetricsSummary(
+                      metrics: calculateRecordingMetrics(_points),
+                    ),
                     const SizedBox(height: 12),
                     OutlinedButton.icon(
                       key: const Key('add-event'),
@@ -963,8 +1055,70 @@ class _RecordingPageState extends State<RecordingPage> {
   );
 }
 
+class _MetricsSummary extends StatelessWidget {
+  const _MetricsSummary({required this.metrics});
+
+  final RecordingMetrics? metrics;
+
+  @override
+  Widget build(BuildContext context) => Wrap(
+    alignment: WrapAlignment.center,
+    spacing: 24,
+    runSpacing: 12,
+    children: [
+      _MetricValue(
+        color: Colors.red,
+        label: 'Peak time',
+        value: metrics == null
+            ? '—'
+            : '${metrics!.peakTimeMinutes.toStringAsFixed(2)} min'
+                  '\n${metrics!.peakIntensity.toStringAsPrecision(4)} intensity',
+      ),
+      _MetricValue(
+        color: Colors.amber.shade800,
+        label: 'AUC to peak',
+        value: metrics == null
+            ? '—'
+            : '${metrics!.aucToPeakIntensityMinutes.toStringAsPrecision(4)}'
+                  ' intensity·min',
+      ),
+    ],
+  );
+}
+
+class _MetricValue extends StatelessWidget {
+  const _MetricValue({
+    required this.color,
+    required this.label,
+    required this.value,
+  });
+
+  final Color color;
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    width: 140,
+    child: Column(
+      children: [
+        Text(label, style: Theme.of(context).textTheme.labelLarge),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.bodyMedium
+              ?.copyWith(color: color, fontWeight: FontWeight.w700),
+        ),
+      ],
+    ),
+  );
+}
+
 class _AddEventDialog extends StatefulWidget {
-  const _AddEventDialog();
+  const _AddEventDialog({required this.pressedAt});
+
+  final DateTime pressedAt;
 
   @override
   State<_AddEventDialog> createState() => _AddEventDialogState();
@@ -1007,7 +1161,7 @@ class _AddEventDialogState extends State<_AddEventDialog> {
           if (text.isNotEmpty) {
             Navigator.pop(
               context,
-              RecordedEvent(timestamp: DateTime.now().toUtc(), text: text),
+              RecordedEvent(timestamp: widget.pressedAt, text: text),
             );
           }
         },
@@ -1034,8 +1188,21 @@ class RecordingPreviewPage extends StatelessWidget {
             _DataChart(
               points: recording.points,
               events: recording.events,
-              recordingStartedAt: recording.startedAt,
               eventTimeScale: recording.eventTimeScale,
+              peakIndex:
+                  calculateRecordingMetrics(recording.points)?.peakIndex ?? 0,
+            ),
+            const SizedBox(height: 16),
+            _MetricsSummary(
+              metrics: recording.peakTimeMinutes == null
+                  ? null
+                  : RecordingMetrics(
+                      peakIndex: 0,
+                      peakTimeMinutes: recording.peakTimeMinutes!,
+                      peakIntensity: recording.peakIntensity!,
+                      aucToPeakIntensityMinutes:
+                          recording.aucToPeakIntensityMinutes!,
+                    ),
             ),
             const SizedBox(height: 16),
             Text('Key events', style: Theme.of(context).textTheme.titleLarge),
@@ -1070,14 +1237,14 @@ class _DataChart extends StatelessWidget {
   const _DataChart({
     required this.points,
     required this.events,
-    required this.recordingStartedAt,
     required this.eventTimeScale,
+    required this.peakIndex,
   });
 
   final List<DataPoint> points;
   final List<RecordedEvent> events;
-  final DateTime recordingStartedAt;
   final double eventTimeScale;
+  final int peakIndex;
 
   @override
   Widget build(BuildContext context) {
@@ -1090,9 +1257,14 @@ class _DataChart extends StatelessWidget {
         .map((point) => point.value)
         .reduce((a, b) => a > b ? a : b)
         .toDouble();
-    final range = maxValue == minValue ? 2.0 : (maxValue - minValue) * 1.3;
-    final low = maxValue == minValue ? minValue - 1 : minValue - range * 0.15;
-    final high = maxValue == minValue ? maxValue + 1 : maxValue + range * 0.15;
+    final range = maxValue - minValue;
+    final padding = range == 0
+        ? (maxValue.abs() * 0.1).clamp(0.000001, double.infinity)
+        : range * 0.15;
+    final lowCandidate = minValue - padding;
+    final highCandidate = maxValue + padding;
+    final low = lowCandidate < 0 ? lowCandidate : 0.0;
+    final high = highCandidate > 0 ? highCandidate : 0.000001;
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -1121,7 +1293,10 @@ class _DataChart extends StatelessWidget {
                   final firstTime = _chartTimeFor(points.first);
                   final timeRange = (_chartTimeFor(points.last) - firstTime)
                       .clamp(usesSourceTime ? 1.0 : 1000.0, double.infinity);
-                  final valueRange = (high - low).clamp(1.0, double.infinity);
+                  final valueRange = (high - low).clamp(
+                    0.000001,
+                    double.infinity,
+                  );
                   return Stack(
                     clipBehavior: Clip.hardEdge,
                     children: [
@@ -1133,6 +1308,9 @@ class _DataChart extends StatelessWidget {
                             high: high,
                             lineColor: colorScheme.primary,
                             gridColor: colorScheme.outlineVariant,
+                            peakIndex: peakIndex,
+                            events: events,
+                            eventTimeScale: eventTimeScale,
                           ),
                         ),
                       ),
@@ -1155,14 +1333,11 @@ class _DataChart extends StatelessWidget {
                       for (final event in events)
                         Builder(
                           builder: (context) {
-                            final chartEventTime = usesSourceTime
-                                ? event.timestamp
-                                          .difference(recordingStartedAt)
-                                          .inMicroseconds /
-                                      Duration.microsecondsPerSecond *
-                                      eventTimeScale
-                                : event.timestamp.millisecondsSinceEpoch
-                                      .toDouble();
+                            final chartEventTime = _eventChartTime(
+                              event,
+                              points.first,
+                              eventTimeScale,
+                            );
                             final progress =
                                 ((chartEventTime - firstTime) / timeRange)
                                     .clamp(0.0, 1.0);
@@ -1240,6 +1415,10 @@ class _DataChart extends StatelessWidget {
         ? point.sourceElapsedSeconds! - firstPoint.sourceElapsedSeconds!
         : point.timestamp.difference(firstPoint.timestamp).inMilliseconds /
               1000;
+    if (point.sourceElapsedSeconds != null &&
+        firstPoint.sourceElapsedSeconds != null) {
+      return '${(seconds / 60).toStringAsFixed(0)} min';
+    }
     if (seconds >= 60) return '${(seconds / 60).toStringAsFixed(0)} min';
     return '${seconds.toStringAsFixed(0)} sec';
   }
@@ -1268,6 +1447,9 @@ class _DataChartPainter extends CustomPainter {
     required this.high,
     required this.lineColor,
     required this.gridColor,
+    required this.peakIndex,
+    required this.events,
+    required this.eventTimeScale,
   });
 
   final List<DataPoint> points;
@@ -1275,6 +1457,9 @@ class _DataChartPainter extends CustomPainter {
   final double high;
   final Color lineColor;
   final Color gridColor;
+  final int peakIndex;
+  final List<RecordedEvent> events;
+  final double eventTimeScale;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1307,6 +1492,57 @@ class _DataChartPainter extends CustomPainter {
         chart.bottom - chart.height * valueProgress,
       );
     }).toList();
+    final areaPeakIndex = peakIndex.clamp(0, coordinates.length - 1);
+    if (areaPeakIndex > 0) {
+      final baselineY =
+          chart.bottom -
+          chart.height * ((0 - low) / (high - low)).clamp(0.0, 1.0);
+      final area = Path()
+        ..moveTo(coordinates.first.dx, baselineY)
+        ..lineTo(coordinates.first.dx, coordinates.first.dy);
+      for (final point in coordinates.skip(1).take(areaPeakIndex)) {
+        area.lineTo(point.dx, point.dy);
+      }
+      area
+        ..lineTo(coordinates[areaPeakIndex].dx, baselineY)
+        ..close();
+      canvas.drawPath(
+        area,
+        Paint()
+          ..color = Colors.amber.withValues(alpha: 0.28)
+          ..style = PaintingStyle.fill,
+      );
+    }
+
+    final peak = coordinates[areaPeakIndex];
+    final peakPaint = Paint()
+      ..color = Colors.red
+      ..strokeWidth = 1.5;
+    canvas
+      ..drawLine(
+        Offset(peak.dx, chart.top),
+        Offset(peak.dx, chart.bottom),
+        peakPaint,
+      )
+      ..drawLine(
+        Offset(chart.left, peak.dy),
+        Offset(chart.right, peak.dy),
+        peakPaint,
+      );
+
+    final eventPaint = Paint()
+      ..color = Colors.deepPurple.withValues(alpha: 0.7)
+      ..strokeWidth = 1.5;
+    for (final event in events) {
+      final eventTime = _eventChartTime(event, points.first, eventTimeScale);
+      final progress = ((eventTime - firstTime) / timeRange).clamp(0.0, 1.0);
+      final x = chart.left + chart.width * progress;
+      canvas.drawLine(
+        Offset(x, chart.top),
+        Offset(x, chart.bottom),
+        eventPaint,
+      );
+    }
     if (coordinates.length > 1) {
       final path = Path()..moveTo(coordinates.first.dx, coordinates.first.dy);
       for (final point in coordinates.skip(1)) {
@@ -1339,5 +1575,19 @@ class _DataChartPainter extends CustomPainter {
       oldDelegate.low != low ||
       oldDelegate.high != high ||
       oldDelegate.lineColor != lineColor ||
-      oldDelegate.gridColor != gridColor;
+      oldDelegate.gridColor != gridColor ||
+      oldDelegate.peakIndex != peakIndex ||
+      oldDelegate.events != events ||
+      oldDelegate.eventTimeScale != eventTimeScale;
 }
+
+double _eventChartTime(
+  RecordedEvent event,
+  DataPoint firstPoint,
+  double eventTimeScale,
+) => firstPoint.sourceElapsedSeconds == null
+    ? event.timestamp.millisecondsSinceEpoch.toDouble()
+    : firstPoint.sourceElapsedSeconds! +
+          event.timestamp.difference(firstPoint.timestamp).inMicroseconds /
+              Duration.microsecondsPerSecond *
+              eventTimeScale;

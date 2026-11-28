@@ -2,7 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 
-const ppgBleDeviceName = 'PPG-NanoESP32';
+const ppgBleDeviceName = 'NanoESP32';
 const ppgBleServiceUuid = '7d2a0001-9c31-4f41-9b7c-5f37d10a1000';
 const ppgBleMeasurementUuid = '7d2a0002-9c31-4f41-9b7c-5f37d10a1000';
 
@@ -12,14 +12,16 @@ final ppgBleMeasurementId = Uuid.parse(ppgBleMeasurementUuid);
 class PpgBleMeasurement {
   const PpgBleMeasurement({
     required this.sequence,
+    required this.sourceElapsedSeconds,
     required this.pd0Volts,
     required this.pd1Volts,
     required this.normalizedIntensity,
   });
 
-  static const packetLength = 16;
+  static const packetLength = 20;
 
   final int sequence;
+  final double? sourceElapsedSeconds;
   final double? pd0Volts;
   final double? pd1Volts;
   final double normalizedIntensity;
@@ -33,10 +35,12 @@ class PpgBleMeasurement {
 
     final bytes = Uint8List.fromList(packet);
     final data = ByteData.sublistView(bytes);
-    final pd0Volts = data.getFloat32(4, Endian.little);
-    final pd1Volts = data.getFloat32(8, Endian.little);
-    final normalizedIntensity = data.getFloat32(12, Endian.little);
-    if ((!pd0Volts.isFinite && !pd0Volts.isNaN) ||
+    final sourceElapsedSeconds = data.getFloat32(4, Endian.little);
+    final pd0Volts = data.getFloat32(8, Endian.little);
+    final pd1Volts = data.getFloat32(12, Endian.little);
+    final normalizedIntensity = data.getFloat32(16, Endian.little);
+    if ((!sourceElapsedSeconds.isFinite && !sourceElapsedSeconds.isNaN) ||
+        (!pd0Volts.isFinite && !pd0Volts.isNaN) ||
         (!pd1Volts.isFinite && !pd1Volts.isNaN) ||
         !normalizedIntensity.isFinite) {
       throw const FormatException('PPG packet contains an invalid value.');
@@ -44,6 +48,9 @@ class PpgBleMeasurement {
 
     return PpgBleMeasurement(
       sequence: data.getUint32(0, Endian.little),
+      sourceElapsedSeconds: sourceElapsedSeconds.isNaN
+          ? null
+          : sourceElapsedSeconds,
       pd0Volts: pd0Volts.isNaN ? null : pd0Volts,
       pd1Volts: pd1Volts.isNaN ? null : pd1Volts,
       normalizedIntensity: normalizedIntensity,
