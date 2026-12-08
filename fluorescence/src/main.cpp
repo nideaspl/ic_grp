@@ -17,7 +17,8 @@
     Fluorescence (ENABLE_FLUORESCENCE)
         ADS1115 + OLED on I2C bus 0 (Wire), LED PWM, sampled here in loop() every 200 ms.
         Serial: untagged "<t> <pd0> <pd1> <norm>" lines (format unchanged; pd0/pd1 = ADS1115 AIN0/AIN1).
-        BLE:    CHARACTERISTIC_UUID_TX.
+        BLE:    CHARACTERISTIC_UUID_TX, read by the Field Notes app. One packet per completed
+                LED on/off cycle (100 samples x 200 ms = 20 s), when a fresh norm value exists.
 
     PPG (ENABLE_PPG)
         MAX30101 alone on I2C bus 1 (Wire1), read by its own FreeRTOS task on core 0 at 100 Hz.
@@ -48,6 +49,11 @@ float norm_val = 0.0;
 float volts0 = 0.0;
 float volts1 = 0.0;
 
+// Per-cycle results for BLE: set when a cycle completes, cleared once sent
+float pd0_signal = 0.0;
+float pd1_signal = 0.0;
+bool cycle_result_ready = false;
+
 // True only if the fluorescence path is enabled AND the ADS1115 answered at boot
 bool fluorescence_active = false;
 
@@ -63,6 +69,9 @@ static void fluorescence_step(void) {
 
     if (sampleCounter == SAMPLES_PER_ON_CYCLE + SAMPLES_PER_OFF_CYCLE) {
         norm_val = get_norm(pd_0, pd_1);
+        pd0_signal = get_channel_signal(pd_0);
+        pd1_signal = get_channel_signal(pd_1);
+        cycle_result_ready = true;
     }
 
     serial_update_record(volts0, volts1, norm_val, sampleCounter, totalSampleCounter, cycleCounter);
@@ -137,8 +146,12 @@ void loop() {
     else                            lcd_draw_ppg(ppg.finger, ppg.bpm, ppg.ir, ppg.red);
     lcd_end_frame();
 
-    // BLE: each sensor on its own characteristic
-    if (fluorescence_active)        ble_send(volts0, volts1, norm_val);
+    // BLE: each sensor on its own characteristic.
+    // Fluorescence goes out once per cycle: the app plots every packet as a new point.
+    if (fluorescence_active && cycle_result_ready) {
+        ble_send(pd0_signal, pd1_signal, norm_val);
+        cycle_result_ready = false;
+    }
     if (ENABLE_PPG && ppg.online)   ble_send_ppg(ppg.finger, ppg.bpm, ppg.ir, ppg.red);
     ble_poll();
 
