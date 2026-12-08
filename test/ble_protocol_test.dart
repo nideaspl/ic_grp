@@ -77,4 +77,50 @@ void main() {
       throwsFormatException,
     );
   });
+
+  test('decodes pulse sequence, heart rate, IR and red counts', () {
+    final data = ByteData(PulseBleReading.packetLength)
+      ..setUint32(0, 42, Endian.little)
+      ..setFloat32(4, 72.5, Endian.little)
+      ..setUint32(8, 123456, Endian.little)
+      ..setUint32(12, 98765, Endian.little);
+
+    final reading = PulseBleReading.fromPacket(data.buffer.asUint8List());
+
+    expect(reading.sequence, 42);
+    expect(reading.heartRateBpm, closeTo(72.5, 0.0001));
+    expect(reading.irCounts, 123456);
+    expect(reading.redCounts, 98765);
+    expect(reading.fingerDetected, isTrue);
+  });
+
+  test('treats a NaN heart rate as no finger on the sensor', () {
+    final data = ByteData(PulseBleReading.packetLength)
+      ..setUint32(0, 1, Endian.little)
+      ..setFloat32(4, double.nan, Endian.little)
+      ..setUint32(8, 1200, Endian.little)
+      ..setUint32(12, 900, Endian.little);
+
+    final reading = PulseBleReading.fromPacket(data.buffer.asUint8List());
+
+    expect(reading.heartRateBpm, isNull);
+    expect(reading.fingerDetected, isFalse);
+    expect(reading.irCounts, 1200);
+  });
+
+  test('rejects pulse packets of the wrong size or with a bad heart rate', () {
+    expect(
+      () => PulseBleReading.fromPacket(List.filled(20, 0)),
+      throwsFormatException,
+    );
+
+    for (final badRate in [double.infinity, -1.0]) {
+      final data = ByteData(PulseBleReading.packetLength)
+        ..setFloat32(4, badRate, Endian.little);
+      expect(
+        () => PulseBleReading.fromPacket(data.buffer.asUint8List()),
+        throwsFormatException,
+      );
+    }
+  });
 }

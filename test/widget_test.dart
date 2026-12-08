@@ -82,4 +82,92 @@ void main() {
     expect(find.text('JSON'), findsOneWidget);
     expect(find.text('CSV'), findsOneWidget);
   });
+
+  test('pulse samples survive saving, and older recordings still load', () {
+    final start = DateTime.utc(2026, 1, 1);
+    final recording = Recording(
+      startedAt: start,
+      endedAt: start.add(const Duration(seconds: 3)),
+      points: const [],
+      events: const [],
+      pulseSamples: [
+        PulseSample(
+          timestamp: start,
+          heartRateBpm: null,
+          irCounts: 1000,
+          redCounts: 800,
+        ),
+        PulseSample(
+          timestamp: start.add(const Duration(seconds: 1)),
+          heartRateBpm: 70,
+          irCounts: 120000,
+          redCounts: 90000,
+        ),
+      ],
+    );
+
+    final restored = Recording.fromJson(
+      jsonDecode(jsonEncode(recording.toJson())) as Map<String, dynamic>,
+    );
+    expect(restored.pulseSamples, hasLength(2));
+    expect(restored.pulseSamples.first.fingerDetected, isFalse);
+    expect(restored.pulseSamples.last.heartRateBpm, 70);
+    expect(restored.pulseSamples.last.irCounts, 120000);
+
+    final legacy = recording.toJson()..remove('pulseSamples');
+    expect(Recording.fromJson(legacy).pulseSamples, isEmpty);
+  });
+
+  test('heart-rate summary skips readings without a heart rate', () {
+    final start = DateTime.utc(2026, 1, 1);
+    PulseSample sample(int second, double? bpm) => PulseSample(
+      timestamp: start.add(Duration(seconds: second)),
+      heartRateBpm: bpm,
+      irCounts: 100000,
+      redCounts: 80000,
+    );
+
+    expect(summarizeHeartRate([sample(0, null), sample(1, 0)]), isNull);
+
+    final summary = summarizeHeartRate([
+      sample(0, null),
+      sample(1, 0),
+      sample(2, 60),
+      sample(3, 80),
+    ])!;
+    expect(summary.averageBpm, 70);
+    expect(summary.minBpm, 60);
+    expect(summary.maxBpm, 80);
+  });
+
+  testWidgets('a pulse-only recording opens with its heart-rate summary', (
+    tester,
+  ) async {
+    final start = DateTime.utc(2026, 1, 1);
+    final recording = Recording(
+      startedAt: start,
+      endedAt: start.add(const Duration(seconds: 2)),
+      points: const [],
+      events: const [],
+      pulseSamples: [
+        for (var second = 0; second < 3; second++)
+          PulseSample(
+            timestamp: start.add(Duration(seconds: second)),
+            heartRateBpm: 60.0 + second * 10,
+            irCounts: 100000,
+            redCounts: 80000,
+          ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(home: RecordingPreviewPage(recording: recording)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('Heart rate'), findsOneWidget);
+    expect(find.text('70 bpm'), findsOneWidget);
+    expect(find.text('60–80 bpm'), findsOneWidget);
+  });
 }

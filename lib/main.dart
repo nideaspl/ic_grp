@@ -62,6 +62,70 @@ double _chartTimeFor(DataPoint point) =>
     point.sourceElapsedSeconds ??
     point.timestamp.millisecondsSinceEpoch.toDouble();
 
+/// A pulse-sensor (PPG) reading saved with a recording, at most one a second.
+class PulseSample {
+  const PulseSample({
+    required this.timestamp,
+    required this.heartRateBpm,
+    required this.irCounts,
+    required this.redCounts,
+  });
+
+  final DateTime timestamp;
+
+  /// Null when no finger was on the sensor; 0 while beats were being counted.
+  final double? heartRateBpm;
+  final int irCounts;
+  final int redCounts;
+
+  bool get fingerDetected => heartRateBpm != null;
+
+  /// Heart rate if the sensor had one, otherwise null.
+  double? get validHeartRateBpm {
+    final bpm = heartRateBpm;
+    return bpm != null && bpm > 0 ? bpm : null;
+  }
+
+  Map<String, Object?> toJson() => {
+    'timestamp': timestamp.toUtc().toIso8601String(),
+    'heartRateBpm': heartRateBpm,
+    'irCounts': irCounts,
+    'redCounts': redCounts,
+  };
+
+  factory PulseSample.fromJson(Map<String, dynamic> json) => PulseSample(
+    timestamp: DateTime.parse(json['timestamp'] as String).toUtc(),
+    heartRateBpm: (json['heartRateBpm'] as num?)?.toDouble(),
+    irCounts: (json['irCounts'] as num).toInt(),
+    redCounts: (json['redCounts'] as num).toInt(),
+  );
+}
+
+class HeartRateSummary {
+  const HeartRateSummary({
+    required this.averageBpm,
+    required this.minBpm,
+    required this.maxBpm,
+  });
+
+  final double averageBpm;
+  final double minBpm;
+  final double maxBpm;
+}
+
+HeartRateSummary? summarizeHeartRate(List<PulseSample> samples) {
+  final rates = samples
+      .map((sample) => sample.validHeartRateBpm)
+      .whereType<double>()
+      .toList();
+  if (rates.isEmpty) return null;
+  return HeartRateSummary(
+    averageBpm: rates.reduce((a, b) => a + b) / rates.length,
+    minBpm: rates.reduce((a, b) => a < b ? a : b),
+    maxBpm: rates.reduce((a, b) => a > b ? a : b),
+  );
+}
+
 class RecordedEvent {
   const RecordedEvent({required this.timestamp, required this.text});
 
@@ -85,6 +149,7 @@ class Recording {
     required this.endedAt,
     required this.points,
     required this.events,
+    this.pulseSamples = const [],
     this.eventTimeScale = 1,
     this.peakTimeMinutes,
     this.peakIntensity,
@@ -95,6 +160,7 @@ class Recording {
   final DateTime endedAt;
   final List<DataPoint> points;
   final List<RecordedEvent> events;
+  final List<PulseSample> pulseSamples;
   final double eventTimeScale;
   final double? peakTimeMinutes;
   final double? peakIntensity;
@@ -113,6 +179,7 @@ class Recording {
     'endedAt': endedAt.toUtc().toIso8601String(),
     'points': points.map((point) => point.toJson()).toList(),
     'events': events.map((event) => event.toJson()).toList(),
+    'pulseSamples': pulseSamples.map((sample) => sample.toJson()).toList(),
     'eventTimeScale': eventTimeScale,
     'peakTimeMinutes': peakTimeMinutes,
     'peakIntensity': peakIntensity,
@@ -130,6 +197,10 @@ class Recording {
       points: points,
       events: (json['events'] as List<dynamic>)
           .map((item) => RecordedEvent.fromJson(item as Map<String, dynamic>))
+          .toList(),
+      // Recordings saved before pulse support have no pulseSamples key.
+      pulseSamples: ((json['pulseSamples'] as List<dynamic>?) ?? const [])
+          .map((item) => PulseSample.fromJson(item as Map<String, dynamic>))
           .toList(),
       eventTimeScale: (json['eventTimeScale'] as num?)?.toDouble() ?? 1,
       peakTimeMinutes:
@@ -344,6 +415,9 @@ class _HomePageState extends State<HomePage> {
         'pd0_volts',
         'pd1_volts',
         'event',
+        'heart_rate_bpm',
+        'ir_counts',
+        'red_counts',
       ],
       [
         'summary',
@@ -352,6 +426,9 @@ class _HomePageState extends State<HomePage> {
         recording.peakTimeMinutes?.toString() ?? '',
         recording.peakIntensity?.toString() ?? '',
         recording.aucToPeakIntensityMinutes?.toString() ?? '',
+        '',
+        '',
+        '',
         '',
         '',
         '',
@@ -367,6 +444,9 @@ class _HomePageState extends State<HomePage> {
           point.pd0Volts?.toString() ?? '',
           point.pd1Volts?.toString() ?? '',
           '',
+          '',
+          '',
+          '',
         ],
       ),
       ...recording.events.map(
@@ -380,6 +460,26 @@ class _HomePageState extends State<HomePage> {
           '',
           '',
           '"${event.text.replaceAll('"', '""')}"',
+          '',
+          '',
+          '',
+        ],
+      ),
+      // heart_rate_bpm is empty when no finger was on the sensor
+      ...recording.pulseSamples.map(
+        (sample) => [
+          'pulse',
+          sample.timestamp.toUtc().toIso8601String(),
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          sample.heartRateBpm?.toString() ?? '',
+          '${sample.irCounts}',
+          '${sample.redCounts}',
         ],
       ),
     ];
@@ -479,6 +579,7 @@ class _HomePageState extends State<HomePage> {
                               title: Text(recording.name),
                               subtitle: Text(
                                 '${recording.points.length} data points · '
+                                '${recording.pulseSamples.isEmpty ? '' : '${recording.pulseSamples.length} pulse samples · '}'
                                 '${recording.events.length} events',
                               ),
                               trailing: Checkbox(
@@ -539,15 +640,21 @@ class RecordingPage extends StatefulWidget {
 }
 
 class _RecordingPageState extends State<RecordingPage> {
+  // The board sends pulse readings every 200 ms; one a second is kept.
+  static const _pulseSampleInterval = Duration(seconds: 1);
+
   late final DateTime _startedAt = DateTime.now().toUtc();
   final FlutterReactiveBle _ble = FlutterReactiveBle();
   final List<DataPoint> _points = [];
   final List<RecordedEvent> _events = [];
+  final List<PulseSample> _pulseSamples = [];
   final Map<String, DiscoveredDevice> _devices = {};
   StreamSubscription<BleStatus>? _statusSubscription;
   StreamSubscription<DiscoveredDevice>? _scanSubscription;
   StreamSubscription<ConnectionStateUpdate>? _connectionSubscription;
   StreamSubscription<List<int>>? _measurementSubscription;
+  StreamSubscription<List<int>>? _pulseSubscription;
+  PulseBleReading? _latestPulse;
   Timer? _scanTimer;
   BleStatus _bleStatus = BleStatus.unknown;
   String _connectionMessage = 'Checking Bluetooth availability…';
@@ -678,13 +785,18 @@ class _RecordingPageState extends State<RecordingPage> {
       characteristicId: ppgBleMeasurementId,
       deviceId: device.id,
     );
+    final pulseCharacteristic = QualifiedCharacteristic(
+      serviceId: ppgBleServiceId,
+      characteristicId: ppgBlePulseId,
+      deviceId: device.id,
+    );
 
     try {
       _connectionSubscription = _ble
           .connectToDevice(
             id: device.id,
             servicesWithCharacteristicsToDiscover: {
-              ppgBleServiceId: [ppgBleMeasurementId],
+              ppgBleServiceId: [ppgBleMeasurementId, ppgBlePulseId],
             },
             connectionTimeout: const Duration(seconds: 12),
           )
@@ -706,18 +818,23 @@ class _RecordingPageState extends State<RecordingPage> {
                         'Measurement stream failed: $error',
                       ),
                     );
+                _pulseSubscription ??= _ble
+                    .subscribeToCharacteristic(pulseCharacteristic)
+                    .listen(
+                      _onPulsePacket,
+                      // The replay sketch has no pulse sensor; carry on
+                      // with fluorescence only.
+                      onError: (Object _) {},
+                    );
               } else if (update.connectionState ==
                   DeviceConnectionState.disconnected) {
-                final measurementSubscription = _measurementSubscription;
-                _measurementSubscription = null;
-                if (measurementSubscription != null) {
-                  unawaited(measurementSubscription.cancel());
-                }
+                unawaited(_cancelSensorStreams());
                 setState(() {
                   _connectingDeviceId = null;
                   _connectedDeviceId = null;
                   _connectedDeviceName = null;
                   _lastSequence = null;
+                  _latestPulse = null;
                   _connectionMessage = 'Disconnected from $name.';
                 });
                 _connectionSubscription = null;
@@ -728,16 +845,13 @@ class _RecordingPageState extends State<RecordingPage> {
             },
             onError: (Object error) {
               if (!mounted) return;
-              final measurementSubscription = _measurementSubscription;
-              _measurementSubscription = null;
-              if (measurementSubscription != null) {
-                unawaited(measurementSubscription.cancel());
-              }
+              unawaited(_cancelSensorStreams());
               _connectionSubscription = null;
               setState(() {
                 _connectingDeviceId = null;
                 _connectedDeviceId = null;
                 _connectedDeviceName = null;
+                _latestPulse = null;
                 _connectionMessage = 'Could not connect to $name: $error';
               });
             },
@@ -781,14 +895,45 @@ class _RecordingPageState extends State<RecordingPage> {
     }
   }
 
-  Future<void> _disconnect() async {
-    final measurementSubscription = _measurementSubscription;
+  void _onPulsePacket(List<int> packet) {
+    if (!mounted) return;
+    final PulseBleReading reading;
+    try {
+      reading = PulseBleReading.fromPacket(packet);
+    } on FormatException {
+      return; // skip it: the next reading follows within 200 ms
+    }
+    final now = DateTime.now().toUtc();
+    setState(() {
+      _latestPulse = reading;
+      final last = _pulseSamples.isEmpty ? null : _pulseSamples.last;
+      if (last == null ||
+          now.difference(last.timestamp) >= _pulseSampleInterval) {
+        _pulseSamples.add(
+          PulseSample(
+            timestamp: now,
+            heartRateBpm: reading.heartRateBpm,
+            irCounts: reading.irCounts,
+            redCounts: reading.redCounts,
+          ),
+        );
+      }
+    });
+  }
+
+  Future<void> _cancelSensorStreams() async {
+    final subscriptions = [_measurementSubscription, _pulseSubscription];
     _measurementSubscription = null;
+    _pulseSubscription = null;
+    for (final subscription in subscriptions) {
+      if (subscription != null) await subscription.cancel();
+    }
+  }
+
+  Future<void> _disconnect() async {
     final connectionSubscription = _connectionSubscription;
     _connectionSubscription = null;
-    if (measurementSubscription != null) {
-      await measurementSubscription.cancel();
-    }
+    await _cancelSensorStreams();
     if (connectionSubscription != null) {
       await connectionSubscription.cancel();
     }
@@ -798,6 +943,7 @@ class _RecordingPageState extends State<RecordingPage> {
       _connectedDeviceName = null;
       _connectingDeviceId = null;
       _lastSequence = null;
+      _latestPulse = null;
       _connectionMessage = 'Disconnected from the Nano ESP32.';
     });
   }
@@ -815,8 +961,11 @@ class _RecordingPageState extends State<RecordingPage> {
     if (event != null && mounted) setState(() => _events.add(event));
   }
 
+  // Either sensor's data is worth saving (the board can run with only one).
+  bool get _hasData => _points.isNotEmpty || _pulseSamples.isNotEmpty;
+
   void _stopRecording() {
-    if (_points.isEmpty) {
+    if (!_hasData) {
       Navigator.of(context).pop();
       return;
     }
@@ -827,7 +976,11 @@ class _RecordingPageState extends State<RecordingPage> {
         endedAt: DateTime.now().toUtc(),
         points: List.unmodifiable(_points),
         events: List.unmodifiable(_events),
-        eventTimeScale: _points.first.sourceElapsedSeconds == null ? 1 : 20,
+        pulseSamples: List.unmodifiable(_pulseSamples),
+        eventTimeScale:
+            _points.isNotEmpty && _points.first.sourceElapsedSeconds != null
+            ? 20
+            : 1,
         peakTimeMinutes: metrics?.peakTimeMinutes,
         peakIntensity: metrics?.peakIntensity,
         aucToPeakIntensityMinutes: metrics?.aucToPeakIntensityMinutes,
@@ -843,6 +996,7 @@ class _RecordingPageState extends State<RecordingPage> {
       _scanSubscription,
       _connectionSubscription,
       _measurementSubscription,
+      _pulseSubscription,
     ];
     for (final subscription in subscriptions) {
       if (subscription != null) unawaited(subscription.cancel());
@@ -929,9 +1083,9 @@ class _RecordingPageState extends State<RecordingPage> {
     appBar: AppBar(
       title: const Text('Data collection'),
       leading: IconButton(
-        tooltip: _points.isEmpty ? 'Cancel session' : 'Stop data collection',
+        tooltip: _hasData ? 'Stop data collection' : 'Cancel session',
         onPressed: _stopRecording,
-        icon: Icon(_points.isEmpty ? Icons.close : Icons.stop_circle_outlined),
+        icon: Icon(_hasData ? Icons.stop_circle_outlined : Icons.close),
       ),
       actions: [
         Padding(
@@ -985,11 +1139,15 @@ class _RecordingPageState extends State<RecordingPage> {
                 peakIndex: calculateRecordingMetrics(_points)!.peakIndex,
               )
             else
-              const Card(
+              Card(
                 child: Padding(
-                  padding: EdgeInsets.all(28),
+                  padding: const EdgeInsets.all(28),
                   child: Center(
-                    child: Text('Connect to the Nano ESP32 to receive data.'),
+                    child: Text(
+                      _connectedDeviceId == null
+                          ? 'Connect to the Nano ESP32 to receive data.'
+                          : 'Waiting for the first fluorescence measurement…',
+                    ),
                   ),
                 ),
               ),
@@ -1036,10 +1194,17 @@ class _RecordingPageState extends State<RecordingPage> {
                 ),
               ),
             ),
+            if (_latestPulse != null || _pulseSamples.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              _PulseLiveCard(
+                latest: _latestPulse,
+                samples: List.unmodifiable(_pulseSamples),
+              ),
+            ],
             const SizedBox(height: 16),
             FilledButton.icon(
               key: const Key('stop-recording'),
-              onPressed: _points.isEmpty ? null : _stopRecording,
+              onPressed: _hasData ? _stopRecording : null,
               icon: const Icon(Icons.stop),
               label: const Text('Stop and save recording'),
               style: FilledButton.styleFrom(
@@ -1115,6 +1280,254 @@ class _MetricValue extends StatelessWidget {
   );
 }
 
+/// Live pulse-sensor readout on the data collection screen.
+class _PulseLiveCard extends StatelessWidget {
+  const _PulseLiveCard({required this.latest, required this.samples});
+
+  final PulseBleReading? latest;
+  final List<PulseSample> samples;
+
+  @override
+  Widget build(BuildContext context) {
+    final textTheme = Theme.of(context).textTheme;
+    final reading = latest;
+    final bpm = reading?.heartRateBpm;
+    final heartRateText = reading == null
+        ? '—'
+        : bpm == null
+        ? 'No finger'
+        : bpm <= 0
+        ? 'Counting…'
+        : bpm.toStringAsFixed(0);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          children: [
+            Text(
+              heartRateText,
+              key: const Key('current-heart-rate'),
+              style: textTheme.displayMedium,
+            ),
+            Text('Heart rate (bpm)', style: textTheme.titleMedium),
+            const SizedBox(height: 16),
+            Wrap(
+              alignment: WrapAlignment.center,
+              spacing: 24,
+              runSpacing: 12,
+              children: [
+                _MetricValue(
+                  color: Colors.deepPurple,
+                  label: 'Infrared (IR)',
+                  value: reading == null ? '—' : '${reading.irCounts}',
+                ),
+                _MetricValue(
+                  color: Colors.red.shade700,
+                  label: 'Red',
+                  value: reading == null ? '—' : '${reading.redCounts}',
+                ),
+              ],
+            ),
+            if (_HeartRateChart.canDraw(samples)) ...[
+              const SizedBox(height: 16),
+              _HeartRateChart(samples: samples),
+            ],
+            const SizedBox(height: 8),
+            Text(
+              '${samples.length} pulse samples saved (one per second)',
+              key: const Key('pulse-progress'),
+              style: textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Heart-rate summary and trend for a saved recording.
+class _HeartRateSummaryCard extends StatelessWidget {
+  const _HeartRateSummaryCard({required this.samples});
+
+  final List<PulseSample> samples;
+
+  @override
+  Widget build(BuildContext context) {
+    final summary = summarizeHeartRate(samples);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Heart rate', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 12),
+            if (summary == null)
+              const Text(
+                'No heart rate was detected: no finger was on the pulse sensor.',
+              )
+            else
+              Center(
+                child: Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 24,
+                  runSpacing: 12,
+                  children: [
+                    _MetricValue(
+                      color: Colors.red.shade700,
+                      label: 'Average',
+                      value: '${summary.averageBpm.toStringAsFixed(0)} bpm',
+                    ),
+                    _MetricValue(
+                      color: Colors.red.shade700,
+                      label: 'Range',
+                      value:
+                          '${summary.minBpm.toStringAsFixed(0)}–'
+                          '${summary.maxBpm.toStringAsFixed(0)} bpm',
+                    ),
+                  ],
+                ),
+              ),
+            if (_HeartRateChart.canDraw(samples)) ...[
+              const SizedBox(height: 16),
+              _HeartRateChart(samples: samples),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+String _durationLabel(Duration duration) {
+  final seconds = duration.inMilliseconds / 1000;
+  if (seconds >= 60) return '${(seconds / 60).toStringAsFixed(0)} min';
+  return '${seconds.toStringAsFixed(0)} sec';
+}
+
+/// Heart rate over time. The line breaks wherever no heart rate was measured.
+class _HeartRateChart extends StatelessWidget {
+  const _HeartRateChart({required this.samples});
+
+  final List<PulseSample> samples;
+
+  static bool canDraw(List<PulseSample> samples) =>
+      samples.where((sample) => sample.validHeartRateBpm != null).length >= 2;
+
+  @override
+  Widget build(BuildContext context) {
+    final rates = samples
+        .map((sample) => sample.validHeartRateBpm)
+        .whereType<double>();
+    final low = (rates.reduce((a, b) => a < b ? a : b) - 5).floorToDouble();
+    final high = (rates.reduce((a, b) => a > b ? a : b) + 5).ceilToDouble();
+    final labelStyle = Theme.of(context).textTheme.labelSmall;
+    return Column(
+      children: [
+        SizedBox(
+          height: 140,
+          width: double.infinity,
+          child: CustomPaint(
+            painter: _HeartRatePainter(
+              samples: samples,
+              low: low,
+              high: high,
+              lineColor: Colors.red.shade400,
+              gridColor: Theme.of(context).colorScheme.outlineVariant,
+            ),
+          ),
+        ),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            Text(
+              '${low.toStringAsFixed(0)}–${high.toStringAsFixed(0)} bpm',
+              style: labelStyle,
+            ),
+            const Spacer(),
+            Text(
+              _durationLabel(
+                samples.last.timestamp.difference(samples.first.timestamp),
+              ),
+              style: labelStyle,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _HeartRatePainter extends CustomPainter {
+  const _HeartRatePainter({
+    required this.samples,
+    required this.low,
+    required this.high,
+    required this.lineColor,
+    required this.gridColor,
+  });
+
+  final List<PulseSample> samples;
+  final double low;
+  final double high;
+  final Color lineColor;
+  final Color gridColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final gridPaint = Paint()
+      ..color = gridColor
+      ..strokeWidth = 1;
+    for (var index = 0; index < 3; index++) {
+      final y = size.height * index / 2;
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
+    }
+
+    final start = samples.first.timestamp;
+    final spanMs = samples.last.timestamp.difference(start).inMilliseconds;
+    final totalMs = spanMs <= 0 ? 1.0 : spanMs.toDouble();
+    final range = (high - low).clamp(1.0, double.infinity);
+    final path = Path();
+    var penDown = false;
+    for (final sample in samples) {
+      final bpm = sample.validHeartRateBpm;
+      if (bpm == null) {
+        penDown = false;
+        continue;
+      }
+      final x =
+          size.width *
+          sample.timestamp.difference(start).inMilliseconds /
+          totalMs;
+      final y = size.height - size.height * (bpm - low) / range;
+      if (penDown) {
+        path.lineTo(x, y);
+      } else {
+        path.moveTo(x, y);
+      }
+      penDown = true;
+    }
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = lineColor
+        ..strokeWidth = 2.5
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _HeartRatePainter oldDelegate) =>
+      oldDelegate.samples != samples ||
+      oldDelegate.low != low ||
+      oldDelegate.high != high ||
+      oldDelegate.lineColor != lineColor ||
+      oldDelegate.gridColor != gridColor;
+}
+
 class _AddEventDialog extends StatefulWidget {
   const _AddEventDialog({required this.pressedAt});
 
@@ -1185,26 +1598,36 @@ class RecordingPreviewPage extends StatelessWidget {
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
-            _DataChart(
-              points: recording.points,
-              events: recording.events,
-              eventTimeScale: recording.eventTimeScale,
-              peakIndex:
-                  calculateRecordingMetrics(recording.points)?.peakIndex ?? 0,
-            ),
-            const SizedBox(height: 16),
-            _MetricsSummary(
-              metrics: recording.peakTimeMinutes == null
-                  ? null
-                  : RecordingMetrics(
-                      peakIndex: 0,
-                      peakTimeMinutes: recording.peakTimeMinutes!,
-                      peakIntensity: recording.peakIntensity!,
-                      aucToPeakIntensityMinutes:
-                          recording.aucToPeakIntensityMinutes!,
-                    ),
-            ),
-            const SizedBox(height: 16),
+            // A pulse-only recording has no fluorescence points to chart.
+            if (recording.points.isNotEmpty) ...[
+              _DataChart(
+                points: recording.points,
+                events: recording.events,
+                eventTimeScale: recording.eventTimeScale,
+                peakIndex:
+                    calculateRecordingMetrics(recording.points)?.peakIndex ?? 0,
+              ),
+              const SizedBox(height: 16),
+              _MetricsSummary(
+                metrics:
+                    recording.peakTimeMinutes == null ||
+                        recording.peakIntensity == null ||
+                        recording.aucToPeakIntensityMinutes == null
+                    ? null
+                    : RecordingMetrics(
+                        peakIndex: 0,
+                        peakTimeMinutes: recording.peakTimeMinutes!,
+                        peakIntensity: recording.peakIntensity!,
+                        aucToPeakIntensityMinutes:
+                            recording.aucToPeakIntensityMinutes!,
+                      ),
+              ),
+              const SizedBox(height: 16),
+            ],
+            if (recording.pulseSamples.isNotEmpty) ...[
+              _HeartRateSummaryCard(samples: recording.pulseSamples),
+              const SizedBox(height: 16),
+            ],
             Text('Key events', style: Theme.of(context).textTheme.titleLarge),
             if (recording.events.isEmpty)
               const Padding(
